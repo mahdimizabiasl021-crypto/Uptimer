@@ -15,6 +15,7 @@ import re
 import sys
 import json
 import time
+import uuid
 import html
 import traceback
 import hashlib
@@ -304,8 +305,9 @@ def load_state():
 # API اینستاباکس
 # ==========================================
 def hdr(m):
+    # InstaBox برای POST/DELETE هدر Idempotency-Key می‌خواهد؛ برای هر درخواست یک کلید تازه
     return {"X-API-Key": m["api_key"], "Content-Type": "application/json",
-            "Accept": "application/json"}
+            "Accept": "application/json", "Idempotency-Key": uuid.uuid4().hex}
 
 
 def check_creds(api_key, machine_id):
@@ -326,17 +328,17 @@ def check_creds(api_key, machine_id):
 
 def do_sleep(m):
     """آزاد کردن lease و Pause رسمی (POST /suspend). -> (ok, متن)"""
-    h, base, out = hdr(m), f"{BASE}/{m['machine_id']}", []
+    base, out = f"{BASE}/{m['machine_id']}", []
     try:
-        r = requests.delete(f"{base}/activity-leases/keepalive", headers=h, timeout=10)
+        r = requests.delete(f"{base}/activity-leases/keepalive", headers=hdr(m), timeout=10)
         out.append(f"lease={r.status_code}")
     except Exception:
         out.append("lease=ERR")
     ok = False
     for _ in range(2):
         try:
-            r = requests.post(f"{base}/{SLEEP_PATH}", headers=h, timeout=15)
-            out.append(f"{SLEEP_PATH}={r.status_code}")
+            r = requests.post(f"{base}/{SLEEP_PATH}", headers=hdr(m), json={}, timeout=15)
+            out.append(f"{SLEEP_PATH}={r.status_code}" + ("" if r.status_code < 300 else f" {r.text[:120]}"))
             if r.status_code in (200, 202):
                 ok = True
                 break
@@ -354,7 +356,7 @@ def do_sleep(m):
 
 def keepalive_step(m, rt):
     """منطق اصلی ربات + تشخیص Pause دستی/Stop/Cooldown. خروجی: ثانیه‌ی انتظار."""
-    h, base = hdr(m), f"{BASE}/{m['machine_id']}"
+    base = f"{BASE}/{m['machine_id']}"
     code, info = get_info(m)
     if code == 200:
         state = str(info.get("state") or "").lower()
@@ -369,6 +371,9 @@ def keepalive_step(m, rt):
                     notify(f"⛔ ماشین «{esc(m['name'])}» به‌خاطر سقف زمان اجرا توسط سرور خوابانده شد.\n"
                            f"تا {fmt_dt(cool)} نمی‌شود بیدارش کرد؛ بعدش ربات خودش بیدارش می‌کند.")
                 return max(15, min(cool - time.time() + 5, 300))
+            if state in ("creating", "starting", "resuming", "stopping", "suspending"):
+                rt["last"] = f"⏳ ماشین در حال تغییر وضعیت است ({state})"
+                return 10
             auto = parse_ts(info.get("autoSuspendedAt"))
             if state == "stopped":
                 path = "start"
@@ -377,11 +382,11 @@ def keepalive_step(m, rt):
             else:
                 path = "wake"
             log(f"⚠️ [{m['name']}] state={state} → {path}")
-            wr = requests.post(f"{base}/{path}", headers=h, timeout=15)
+            wr = requests.post(f"{base}/{path}", headers=hdr(m), json={}, timeout=15)
             if (wr.status_code == 409 and path == "wake"
                     and not any(x in wr.text for x in ("cooldown", "operation_conflict"))):
                 path = "resume"
-                wr = requests.post(f"{base}/{path}", headers=h, timeout=15)
+                wr = requests.post(f"{base}/{path}", headers=hdr(m), json={}, timeout=15)
             if "machine_cooldown" in wr.text:
                 rt["last"] = "⏳ سرور اجازه‌ی بیدارشدن نمی‌دهد (Cooldown)"
                 return 60
@@ -393,7 +398,7 @@ def keepalive_step(m, rt):
         if rt.get("cool_notified"):
             rt["cool_notified"] = False
             notify(f"🟢 ماشین «{esc(m['name'])}» بعد از Cooldown دوباره بیدار شد.")
-        lr = requests.put(f"{base}/activity-leases/keepalive", headers=h,
+        lr = requests.put(f"{base}/activity-leases/keepalive", headers=hdr(m),
                           json={"ttlSeconds": 300}, timeout=10)
         rt["last"] = ("🟢 سرور روشن است | سیگنال ضدخواب تمدید شد"
                       if lr.status_code in (200, 204) else "🟢 سرور روشن است")
@@ -421,11 +426,12 @@ def sleep_now(key):
         m = json.loads(json.dumps(src))
     rt["cmd_ts"] = time.time()
     with rt["lock"]:  # جلوی تمدید lease/ بیدارکردن هم‌زمان worker را می‌گیرد
-        ok, res = do_sleep(m)
+        _, res = do_sleep(m)
+        ok = False
         for _ in range(8):  # حداکثر ~۱۶ ثانیه تا تایید خوابیدن
             try:
                 _, info = get_info(m, 8)
-                if str(info.get("state")).lower() != "running":
+                if str(info.get("state")).lower() in ("suspended", "paused", "stopped"):
                     ok = True
                     break
             except Exception:
