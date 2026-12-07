@@ -16,6 +16,7 @@ import sys
 import json
 import time
 import html
+import traceback
 import hashlib
 import threading
 from datetime import datetime, timedelta, timezone
@@ -173,8 +174,17 @@ def tg(method, **p):
 
 
 def send(chat, text, kb=None):
-    return tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
-              reply_markup=kb, disable_web_page_preview=True)
+    r = tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
+           reply_markup=kb, disable_web_page_preview=True)
+    if not r.get("ok"):
+        log(f"⚠️ sendMessage ناموفق: {r.get('description')}")
+        # اگر مشکل از HTML بود، بدون قالب‌بندی دوباره بفرست
+        plain = re.sub(r"<[^>]+>", "", text)
+        r = tg("sendMessage", chat_id=chat, text=plain, reply_markup=kb,
+               disable_web_page_preview=True)
+        if not r.get("ok"):
+            log(f"⚠️ ارسال متن ساده هم ناموفق: {r.get('description')}")
+    return r
 
 
 def edit(chat, mid, text, kb=None):
@@ -672,6 +682,9 @@ def handle_message(msg):
     if uid not in OWNER_IDS:
         send(chat, f"⛔ دسترسی ندارید.\nآیدی شما: <code>{uid}</code>")
         return
+    if text.startswith("/ping"):
+        send(chat, "pong ✅")
+        return
     if text.startswith("/start") or text.startswith("/menu") or text.startswith("/help"):
         PENDING.pop(chat, None)
         t, kb = main_view()
@@ -753,13 +766,19 @@ def handle_message(msg):
 
 
 def handle_update(u):
+    chat = None
     try:
         if "callback_query" in u:
+            chat = (u["callback_query"].get("message") or {}).get("chat", {}).get("id")
             handle_callback(u["callback_query"])
         elif "message" in u:
+            chat = u["message"]["chat"]["id"]
             handle_message(u["message"])
     except Exception as e:
-        log(f"⚠️ خطا در پردازش آپدیت: {e}")
+        log("⚠️ خطا در پردازش آپدیت:\n" + traceback.format_exc())
+        if chat:
+            PENDING.pop(chat, None)
+            send(chat, f"⚠️ خطای داخلی: <code>{esc(str(e)[:200])}</code>\nدوباره /start بزنید.")
 
 
 def poll_loop():
@@ -771,7 +790,8 @@ def poll_loop():
                 "timeout": 50, "offset": offset,
                 "allowed_updates": ["message", "callback_query"]}).json()
             if not r.get("ok"):
-                log(f"⚠️ getUpdates: {r.get('description')}")
+                log(f"⚠️ getUpdates: {r.get('description')} "
+                    "(اگر Conflict است، یک نمونه‌ی دیگر ربات با همین توکن در حال اجراست)")
                 time.sleep(5)
                 continue
             for u in r["result"]:
