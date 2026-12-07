@@ -411,12 +411,39 @@ def keepalive_step(m, rt):
     return POLL
 
 
+def sleep_now(key):
+    """خاموشی فوری: همین لحظه Pause می‌زند و صبر می‌کند تا ماشین واقعاً از حالت running خارج شود."""
+    rt = RT.get(key)
+    with LOCK:
+        src = STATE["machines"].get(key)
+        if not src or not rt:
+            return False, "—"
+        m = json.loads(json.dumps(src))
+    rt["cmd_ts"] = time.time()
+    with rt["lock"]:  # جلوی تمدید lease/ بیدارکردن هم‌زمان worker را می‌گیرد
+        ok, res = do_sleep(m)
+        for _ in range(8):  # حداکثر ~۱۶ ثانیه تا تایید خوابیدن
+            try:
+                _, info = get_info(m, 8)
+                if str(info.get("state")).lower() != "running":
+                    ok = True
+                    break
+            except Exception:
+                pass
+            time.sleep(2)
+        rt["applied"], rt["sleep_ok"] = "off", ok
+        rt["last"] = (f"⛔ ماشین Pause شد ({res})" if ok
+                      else f"❌ Pause تایید نشد، دوباره تلاش می‌شود ({res})")
+    return ok, res
+
+
 # ==========================================
 # Worker هر ماشین (یک thread مستقل برای هر کدام)
 # ==========================================
 def start_worker(key):
     RT[key] = {"event": threading.Event(), "stop": False, "applied": None,
-               "last": "—", "api_state": None, "cmd_ts": 0}
+               "last": "—", "api_state": None, "cmd_ts": 0,
+               "lock": threading.RLock()}
     threading.Thread(target=worker, args=(key,), daemon=True).start()
 
 
@@ -433,37 +460,38 @@ def worker(key):
     time.sleep(len(RT) % 5)  # کمی پراکنده‌سازی
     while not rt["stop"]:
         rt["event"].clear()
-        with LOCK:
-            src = STATE["machines"].get(key)
-            if not src:
-                return
-            m = json.loads(json.dumps(src))
         wait = POLL
-        try:
-            desired, reason, until = decide(m, time.time())
-            prev = rt["applied"]
-            if desired == "off":
-                if prev != "off" or not rt.get("sleep_ok", True):
-                    ok, res = do_sleep(m)
-                    rt["sleep_ok"] = ok
-                    rt["last"] = (f"⛔ ماشین Pause شد ({res})" if ok
-                                  else f"❌ Pause ناموفق، دوباره تلاش می‌شود ({res})")
-                    rt["applied"] = "off"
-                    if prev != "off" and prev is not None and time.time() - rt["cmd_ts"] > 20:
-                        why = "طبق زمان‌بندی" if reason == "schedule" else "طبق تایمر"
-                        notify(f"🔴 ماشین «{esc(m['name'])}» {why} خاموش شد"
-                               + (f" (تا {fmt_time(until)})" if until else ""))
-                wait = 20
-            else:
-                if prev != "on":
-                    rt["applied"] = "on"
-                    if prev is not None and time.time() - rt["cmd_ts"] > 20:
-                        notify(f"🟢 ماشین «{esc(m['name'])}» دوباره فعال شد و آپتایم از سر گرفته شد.")
-                wait = keepalive_step(m, rt)
-        except requests.exceptions.RequestException as e:
-            rt["last"] = f"🌐 خطای موقت ارتباط: {str(e)[:80]}"
-        except Exception as e:
-            rt["last"] = f"⚠️ خطا: {str(e)[:80]}"
+        with rt["lock"]:
+            with LOCK:  # snapshot را داخل قفل ماشین بگیر تا داده‌ی قدیمی استفاده نشود
+                src = STATE["machines"].get(key)
+                if not src:
+                    return
+                m = json.loads(json.dumps(src))
+            try:
+                desired, reason, until = decide(m, time.time())
+                prev = rt["applied"]
+                if desired == "off":
+                    if prev != "off" or not rt.get("sleep_ok", True):
+                        ok, res = do_sleep(m)
+                        rt["sleep_ok"] = ok
+                        rt["last"] = (f"⛔ ماشین Pause شد ({res})" if ok
+                                      else f"❌ Pause ناموفق، دوباره تلاش می‌شود ({res})")
+                        rt["applied"] = "off"
+                        if prev != "off" and prev is not None and time.time() - rt["cmd_ts"] > 20:
+                            why = "طبق زمان‌بندی" if reason == "schedule" else "طبق تایمر"
+                            notify(f"🔴 ماشین «{esc(m['name'])}» {why} خاموش شد"
+                                   + (f" (تا {fmt_time(until)})" if until else ""))
+                    wait = 20
+                else:
+                    if prev != "on":
+                        rt["applied"] = "on"
+                        if prev is not None and time.time() - rt["cmd_ts"] > 20:
+                            notify(f"🟢 ماشین «{esc(m['name'])}» دوباره فعال شد و آپتایم از سر گرفته شد.")
+                    wait = keepalive_step(m, rt)
+            except requests.exceptions.RequestException as e:
+                rt["last"] = f"🌐 خطای موقت ارتباط: {str(e)[:80]}"
+            except Exception as e:
+                rt["last"] = f"⚠️ خطا: {str(e)[:80]}"
         rt["event"].wait(wait)
 
 
@@ -633,17 +661,19 @@ def handle_callback(cb):
         with LOCK:
             m["manual_off"], m["off_until"] = True, 0
         save_state()
-        RT[key]["applied"] = None  # تا حتی اگر قبلاً خاموش بوده، دوباره دستور اجرا شود
-        poke(key)
-        show_panel(4)
+        edit(chat, mid, f"⏳ در حال خاموش کردن «{esc(m['name'])}» ...")
+        sleep_now(key)
+        poke(key, user=False)
+        show_panel()
     elif cmd == "t":
         hours = float(parts[2])
         with LOCK:
             m["manual_off"], m["off_until"] = False, now + hours * 3600
         save_state()
-        RT[key]["applied"] = None
-        poke(key)
-        show_panel(4)
+        edit(chat, mid, f"⏳ در حال خاموش کردن «{esc(m['name'])}» برای {parts[2]} ساعت ...")
+        sleep_now(key)
+        poke(key, user=False)
+        show_panel()
     elif cmd == "sch":
         with LOCK:
             m["sched"]["enabled"] = not m["sched"]["enabled"]
